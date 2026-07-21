@@ -1,57 +1,82 @@
-# Video Face, Head-Pose & Eye-Gaze Detection
+# Video Multi-Person Pose Tracking
 
-Simple Python project that detects **faces**, **head pose** and **eye gaze**
-in a video using [MediaPipe](https://developers.google.com/mediapipe) and OpenCV.
-It runs inside Docker, so no local Python setup is needed.
+Detects and tracks **multiple people** in a video and writes an annotated
+copy showing, per person:
 
-## What it does
+- the 17-keypoint COCO body skeleton (joints + limbs)
+- a bounding box with a **persistent track ID** (`person 1`, `person 2`, …)
+- a per-frame person count
 
-For every frame of the input video it:
+## How it works
 
-- Finds every face with the **full-range FaceDetection** model (works for
-  small/distant faces too), then runs **Face Mesh** (478 landmarks with iris
-  refinement) on a crop of each face
-- Draws rectangles around each **face**, both **eyes** and the **mouth**
-- Estimates **gaze direction** (left / right / up / down / center) from the
-  iris position inside the eye opening
-- Estimates **head pose** (pitch / yaw in degrees) with `cv2.solvePnP`
-- Writes an annotated video to `output/`
+The pipeline uses the detector + pose-estimator combo popularized by
+OpenMMLab, served through [rtmlib](https://github.com/Tau-J/rtmlib) on
+ONNX Runtime (CPU, no GPU required):
+
+1. **YOLOX** finds every person in the frame.
+2. **RTMPose** estimates 17 body keypoints on each person crop. RTMPose is
+   designed for real-time multi-person pose estimation, with better accuracy
+   and occlusion handling than MediaPipe-style single-shot solutions.
+3. A lightweight **tracker** keeps each person's ID stable through
+   occlusions and detector flicker: IoU matching against motion-predicted
+   boxes, plus distance-based re-capture of recently lost tracks (up to
+   `--max-misses` frames, default 30). Someone who fully leaves the scene
+   and returns later gets a new ID — persistent identity across absences
+   would need a learned re-ID embedding (e.g. OSNet), not shipped here.
 
 ## Project layout
 
 ```
 video-analysis/
-├── detect.py          # detection script
+├── detect.py         # detection + tracking script (runs inside the container)
 ├── Dockerfile
 ├── requirements.txt
-├── run.sh             # build + run helper
-├── input/input.mp4    # the input video (fixed name)
-└── output/            # annotated videos are written here
+├── run.sh            # build (if needed) + run helper
+├── input/            # put your source video here
+└── output/           # annotated video is written here
 ```
 
 ## Run it
 
-Place your video at `input/input.mp4`, then:
+Requires Docker. Place your video at `input/input.mp4`, then:
 
 ```bash
 ./run.sh                                  # processes input/input.mp4
 ./run.sh input/other.mp4 output/other.mp4 # custom input/output
+./run.sh input/input.mp4 output/annotated.mp4 --mode lightweight
 ```
+
+The first run builds the image (the ONNX checkpoints are downloaded at
+build time, so the container needs no network access when it runs). Set
+`REBUILD=1 ./run.sh` to force a rebuild after code changes.
 
 Or manually:
 
 ```bash
-docker build -t video-pose-gaze .
-docker run --rm -v "$(pwd):/app/data" video-pose-gaze \
+docker build -t video-multi-pose .
+docker run --rm -v "$(pwd):/app/data" video-multi-pose \
     --input /app/data/input/input.mp4 \
     --output /app/data/output/annotated.mp4
 ```
 
-## Notes
+## Options (passed through to `detect.py`)
 
-- Gaze thresholds (in `gaze_direction()` in `detect.py`) can be tuned:
-  the horizontal/vertical ratios are 0.5 when the iris is centered.
-- Up to 5 faces are tracked simultaneously, each with its own boxes and
-  gaze/head-pose label (`--max-faces N` to change).
+| Flag | Default | Meaning |
+|---|---|---|
+| `--mode` | `balanced` | Model pair: `lightweight` (YOLOX-tiny + RTMPose-t), `balanced` (YOLOX-m + RTMPose-m), `performance` (YOLOX-l + RTMPose-l) |
+| `--kpt-thr` | `0.4` | Minimum keypoint confidence to draw / count |
+| `--max-misses` | `30` | Frames a lost track survives before its ID is retired |
+| `--track-log` | off | CSV path to log `frame,id,cx,cy` for every tracked person |
+
+Only the `balanced` checkpoints are baked into the image; other modes
+download their models on first use, which needs network access inside the
+container and a writable model cache (`$HOME/.cache/rtmlib`).
+
+## Tuning notes
+
+- Raise `--kpt-thr` (e.g. `0.6`) to suppress low-confidence limbs on
+  partially occluded people; lower it to keep more of the skeleton.
+- For fast-moving subjects or low-fps video, lower `iou_thr` in
+  `PersonTracker` (see `detect.py`) or raise `--max-misses`.
 - Output is written with the `mp4v` codec; re-encode with ffmpeg if you
-  need H.264.
+  need H.264 or browser playback.
